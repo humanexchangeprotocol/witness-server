@@ -84,7 +84,7 @@ const SELF_URL = process.env.HCP_URL || null; // This server's public URL (legac
 const SELF_HOST = process.env.HCP_PUBLIC_IP || null;
 const SELF_PORT_PUBLIC = parseInt(process.env.HCP_PUBLIC_PORT, 10) || (parseInt(process.env.HCP_PORT, 10) || 3141);
 const SEED_PEERS = (process.env.HCP_SEEDS || '').split(',').map(s => s.trim()).filter(Boolean);
-const VERSION = '2.15.0';
+const VERSION = '2.16.0';
 
 let db = null;
 let serverKeys = null;
@@ -491,9 +491,11 @@ async function initDatabase() {
       max_redemptions INTEGER NOT NULL DEFAULT 1,
       redemption_count INTEGER NOT NULL DEFAULT 0,
       closed INTEGER NOT NULL DEFAULT 0,
-      created_at INTEGER NOT NULL
+      created_at INTEGER NOT NULL,
+      room_code TEXT
     )
   `);
+  try { db.run('ALTER TABLE pipes ADD COLUMN room_code TEXT'); } catch(e) {} // v2.16.0: a room's short code
 
   db.run(`
     CREATE TABLE IF NOT EXISTS pipe_redemptions (
@@ -593,7 +595,7 @@ const MINIMAL_COLUMNS = {
   witnessed_mints: ['mint_hash', 'device_ts', 'server_ts', 'server_sig', 'act_hash', 'created_at'],
   sessions: ['my_code', 'their_code', 'fingerprint', 'public_key', 'encrypted_snapshot', 'created_at', 'session_key', 'session_sig', 'session_commit'],
   session_proposals: ['session_key', 'proposer_code', 'status', 'encrypted_exchange', 'act_hash', 'proposer_act_sig', 'confirmer_act_sig', 'device_ts', 'confirmer_device_ts', 'created_at', 'resolved_at'],
-  pipes: ['pipe_code', 'owner_fingerprint', 'owner_public_key', 'max_redemptions', 'redemption_count', 'closed', 'created_at'],
+  pipes: ['pipe_code', 'owner_fingerprint', 'owner_public_key', 'max_redemptions', 'redemption_count', 'closed', 'created_at', 'room_code'],
   pipe_redemptions: ['pipe_code', 'redeemer_code', 'owner_code', 'redeemer_fingerprint', 'redeemer_public_key', 'created_at'],
 };
 const DROPPED_TABLES = ['pair_halves', 'poh_pings', 'presence_registry', 'counters'];
@@ -2155,6 +2157,16 @@ function validPipeName(name) {
     (typeof name === 'string' && name.length <= 80);
 }
 
+// v2.16.0 (Nov 30 2026, group exchange): a room is an uncapped pipe that can also be found
+// by a short code, four letters from the same charset, so a person can type it on Join
+// (the app shows it after the witness's street, six letters in all). The code is an
+// address and nothing else: a session code by another name, on the allowlist as one.
+// It finds the room only while the room is open; closing the pipe ends it.
+const ROOM_TTL_S = 2 * 60 * 60;
+function validRoomCode(code) {
+  return typeof code === 'string' && /^[ACDEFGHJKMNPQRTUVWXYZ]{4}$/.test(code);
+}
+
 // Shape validators (pure, exported for tests).
 function validatePipeCreateShape(body) {
   if (!body || typeof body !== 'object') return 'not an object';
@@ -2164,6 +2176,10 @@ function validatePipeCreateShape(body) {
   if (!validPipeName(body.name)) return 'invalid name';
   const cap = body.max_redemptions;
   if (cap !== undefined && (!Number.isInteger(cap) || cap < 0 || cap > 500)) return 'invalid max_redemptions';
+  if (body.room_code !== undefined && body.room_code !== null) {
+    if (!validRoomCode(body.room_code)) return 'invalid room_code';
+    if (cap !== 0) return 'room_code needs an uncapped pipe';
+  }
   return null;
 }
 
@@ -2202,7 +2218,7 @@ function uniqueOwnerCode() {
 // --- POST /pipe ---
 // Inviter opens a pipe. Body: { pipe_code, fingerprint, public_key,
 // name?, max_redemptions? } (1 = single invite, 0 = uncapped room).
-app.post('/pipe', allow(['pipe_code', 'fingerprint', 'public_key', 'max_redemptions']), (req, res) => {
+app.post('/pipe', allow(['pipe_code', 'fingerprint', 'public_key', 'max_redemptions', 'room_code']), (req, res) => {
   try {
     const shapeError = validatePipeCreateShape(req.body);
     if (shapeError) return res.status(400).json({ error: shapeError });
@@ -2218,13 +2234,24 @@ app.post('/pipe', allow(['pipe_code', 'fingerprint', 'public_key', 'max_redempti
       return res.status(409).json({ error: 'Pipe code in use' });
     }
 
+    // v2.16.0: a room code must not be the code of another open room or of a live session
+    // on this witness; the phone picks another and asks again.
+    const room_code = req.body.room_code || null;
+    if (room_code) {
+      const inRooms = db.exec('SELECT pipe_code FROM pipes WHERE room_code = ? AND closed = 0 AND created_at > ?', [room_code, now - ROOM_TTL_S]);
+      const inSessions = db.exec('SELECT my_code FROM sessions WHERE my_code = ? OR their_code = ?', [room_code, room_code]);
+      if ((inRooms.length > 0 && inRooms[0].values.length > 0) || (inSessions.length > 0 && inSessions[0].values.length > 0)) {
+        return res.status(409).json({ error: 'Room code in use' });
+      }
+    }
+
     db.run(
-      'INSERT INTO pipes (pipe_code, owner_fingerprint, owner_public_key, max_redemptions, redemption_count, closed, created_at) VALUES (?, ?, ?, ?, 0, 0, ?)',
-      [pipe_code, fingerprint, JSON.stringify(public_key), cap, now]
+      'INSERT INTO pipes (pipe_code, owner_fingerprint, owner_public_key, max_redemptions, redemption_count, closed, created_at, room_code) VALUES (?, ?, ?, ?, 0, 0, ?, ?)',
+      [pipe_code, fingerprint, JSON.stringify(public_key), cap, now, room_code]
     );
     saveDatabase();
-    console.log(`[pipe] Opened: ${pipe_code} (cap ${cap === 0 ? 'uncapped' : cap})`);
-    res.json({ created: true, pipe_code });
+    console.log(`[pipe] Opened: ${pipe_code} (cap ${cap === 0 ? 'uncapped' : cap}${room_code ? ', room' : ''})`);
+    res.json(room_code ? { created: true, pipe_code, room_code } : { created: true, pipe_code });
   } catch (e) {
     console.error('[pipe] CREATE error:', e.message);
     res.status(500).json({ error: 'Internal server error' });
@@ -2236,9 +2263,30 @@ app.post('/pipe', allow(['pipe_code', 'fingerprint', 'public_key', 'max_redempti
 // Response introduces the owner and a server-generated owner-side
 // session code for this pairing, so the redeemer can immediately
 // join the normal session machinery. Idempotent per redeemer.
-app.post('/pipe/:code/redeem', allow(['redeemer_code', 'fingerprint', 'public_key']), (req, res) => {
+app.post('/pipe/:code/redeem', allow(['redeemer_code', 'fingerprint', 'public_key']), (req, res) => pipeRedeem(req, res, req.params.code));
+
+// --- POST /room/:code/redeem (v2.16.0) ---
+// The same redemption, found by a room's short code. Rate limited like a join, since the
+// code is short. Answers 404 when no room has that code (the phone then treats what was
+// typed as an ordinary session code) and 'closed' when the room has just closed.
+app.post('/room/:code/redeem', allow(['redeemer_code', 'fingerprint', 'public_key']), (req, res) => {
   try {
-    const pipeCode = req.params.code;
+    const roomCode = req.params.code;
+    if (!validRoomCode(roomCode)) return res.status(404).json({ accepted: false, reason: 'not_found' });
+    if (!joinAllowed(req)) return res.status(429).json({ error: 'Too many joins. Wait a few minutes.' });
+    const now = Math.floor(Date.now() / 1000);
+    const rows = db.exec('SELECT pipe_code, closed FROM pipes WHERE room_code = ? AND created_at > ? ORDER BY created_at DESC LIMIT 1', [roomCode, now - ROOM_TTL_S]);
+    if (rows.length === 0 || rows[0].values.length === 0) return res.status(404).json({ accepted: false, reason: 'not_found' });
+    if (rows[0].values[0][1]) return res.json({ accepted: false, reason: 'closed' });
+    return pipeRedeem(req, res, rows[0].values[0][0]);
+  } catch (e) {
+    console.error('[room] REDEEM error:', e.message);
+    res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+function pipeRedeem(req, res, pipeCode) {
+  try {
     if (!validPipeCode(pipeCode)) return res.status(400).json({ error: 'Invalid pipe code' });
     const shapeError = validatePipeRedeemShape(req.body);
     if (shapeError) return res.status(400).json({ error: shapeError });
@@ -2301,7 +2349,7 @@ app.post('/pipe/:code/redeem', allow(['redeemer_code', 'fingerprint', 'public_ke
     console.error('[pipe] REDEEM error:', e.message);
     res.status(500).json({ error: 'Internal server error' });
   }
-});
+}
 
 // --- POST /pipe/:code/owner (v2.10.0), GET /pipe/:code/owner (older apps) ---
 // Inviter polls for redemptions. Requires the owner fingerprint so a
@@ -2495,5 +2543,6 @@ module.exports = {
   validPipeName,
   validatePipeCreateShape,
   validatePipeRedeemShape,
+  validRoomCode,
   generateOwnerCode,
 };

@@ -12,6 +12,7 @@ const {
   validatePipeCreateShape,
   validatePipeRedeemShape,
   generateOwnerCode,
+  validRoomCode,
 } = require('./server.js');
 
 let passed = 0;
@@ -124,6 +125,16 @@ for (let i = 0; i < 200; i++) {
 }
 check('always 4 chars from the language-proof charset (200 draws)', allValid);
 check('draws are not constant (200 draws yield > 50 distinct codes)', codes.size > 50, 'distinct=' + codes.size);
+
+console.log('');
+console.log('room code (v2.16.0)');
+check('accepts four letters from the charset', validRoomCode('ACDE') === true);
+check('rejects a letter outside the charset', validRoomCode('ABCD') === false);
+check('rejects lowercase, short and long', !validRoomCode('acde') && !validRoomCode('ACD') && !validRoomCode('ACDEF'));
+check('create: room_code with an uncapped pipe', validatePipeCreateShape(baseCreate({ max_redemptions: 0, room_code: 'ACDE' })) === null);
+check('create: room_code refused on a single invite', validatePipeCreateShape(baseCreate({ max_redemptions: 1, room_code: 'ACDE' })) !== null);
+check('create: bad room_code refused', validatePipeCreateShape(baseCreate({ max_redemptions: 0, room_code: 'ABCD' })) !== null);
+check('create: no room_code still fine', validatePipeCreateShape(baseCreate({ max_redemptions: 0 })) === null);
 
 console.log('');
 console.log('Results: ' + passed + ' passed, ' + failed + ' failed');
